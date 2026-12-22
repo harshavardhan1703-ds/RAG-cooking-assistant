@@ -1,259 +1,208 @@
 import os
-import chromadb
 from pathlib import Path
+import chromadb
 from dotenv import load_dotenv
-from langchain_groq import ChatGroq
-from sentence_transformers import SentenceTransformer
 from langchain_community.document_loaders import PyMuPDFLoader
+from langchain_groq import ChatGroq
 from langchain_text_splitters import RecursiveCharacterTextSplitter
+from sentence_transformers import SentenceTransformer
 
-# Load secret API keys from the local .env file
 load_dotenv()
-print("Environment variables loaded successfully.")
 
 
-# STEP 1: FUNCTION TO READ ALL PDF FILES
 def process_all_pdfs(pdf_directory):
-    """
-    This function looks inside the specified folder, 
-    finds all PDF files, and extracts text page by page.
-    """
-    print(f"Starting to scan directory for PDFs: {pdf_directory}")
-    
-    all_extracted_documents = []
-    target_directory = Path(pdf_directory)
-    
-    # Get a list of all PDF files in the folder using pathlib
-    found_pdf_files = list(target_directory.glob("*.pdf"))
-    print(f"Found {len(found_pdf_files)} PDF file(s) in the folder.")
-    
-    # Loop through each PDF file found
-    for single_pdf_file in found_pdf_files:
-        print(f"Reading file: {single_pdf_file.name}")
-        
-        # Initialize the PDF loader using PyMuPDFLoader for reliable text extraction
-        pdf_loader = PyMuPDFLoader(str(single_pdf_file))
-        
-        # Load all pages from the current PDF
-        loaded_pages = pdf_loader.load()
-        print(f"Successfully loaded {len(loaded_pages)} pages from {single_pdf_file.name}")
-        
-        # Add these pages to our master document list
-        all_extracted_documents.extend(loaded_pages)
-        
-    print(f"Total pages loaded across all PDFs: {len(all_extracted_documents)}")
-    return all_extracted_documents
+    print(f"Scanning folder for PDFs: {pdf_directory}")
+    all_documents = []
+    pdf_files = list(Path(pdf_directory).glob("*.pdf"))
+    print(f"Found {len(pdf_files)} PDF file(s).")
+
+    for pdf_file in pdf_files:
+        print(f"Reading: {pdf_file.name}")
+        pages = PyMuPDFLoader(str(pdf_file)).load()
+        print(f"Loaded {len(pages)} pages from {pdf_file.name}")
+        all_documents.extend(pages)
+
+    print(f"Total pages loaded: {len(all_documents)}")
+    return all_documents
 
 
-# STEP 2: FUNCTION TO SPLIT TEXT INTO CHUNKS
 def split_documents(raw_documents):
-    """
-    Takes raw document pages and breaks them down into 
-    smaller, manageable text chunks for the vector database.
-    """
-    print("Initializing text splitter...")
-    
-    text_splitter_tool = RecursiveCharacterTextSplitter(
-        chunk_size=1000, 
-        chunk_overlap=200
-    )
-    
-    document_chunks = text_splitter_tool.split_documents(raw_documents)
-    print(f"Split raw documents into {len(document_chunks)} total text chunks.")
-    return document_chunks
+    print("Splitting documents into chunks...")
+    splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=200)
+    chunks = splitter.split_documents(raw_documents)
+
+    # Skip blank pages/chunks
+    clean_chunks = []
+    for chunk in chunks:
+        if chunk.page_content.strip():
+            clean_chunks.append(chunk)
+
+    print(f"Created {len(clean_chunks)} text chunks.")
+    return clean_chunks
 
 
-# STEP 3: EMBEDDING MANAGER CLASS
 class EmbeddingManager:
-    """
-    Responsible for loading the Sentence Transformer model 
-    and converting text chunks into numerical vector embeddings.
-    """
     def __init__(self, model_name="all-MiniLM-L6-v2"):
-        print(f"Loading sentence transformer embedding model: {model_name}")
-        self.model_name = model_name
-        self.sentence_model = SentenceTransformer(model_name)
-        print("Embedding model loaded and ready.")
-        
-    def generate_embeddings(self, list_of_texts):
-        print(f"Generating vector embeddings for {len(list_of_texts)} text items...")
-        vector_embeddings = self.sentence_model.encode(list_of_texts)
-        print("Embeddings generated successfully.")
-        return vector_embeddings
+        print(f"Loading embedding model: {model_name}")
+        self.model = SentenceTransformer(model_name)
+
+    def generate_embeddings(self, texts):
+        return self.model.encode(texts)
 
 
-# STEP 4: VECTOR STORE CLASS (USING CHROMADB)
 class VectorStore:
-    """
-    Manages the ChromaDB persistent database where text chunks 
-    and their vector embeddings are stored for fast searching.
-    """
     def __init__(self, collection_name="pdf_documents", persist_directory="data/vector_store"):
-        print(f"Initializing Vector Store at directory: {persist_directory}")
-        
-        # Ensure the directory exists on the computer
         os.makedirs(persist_directory, exist_ok=True)
-        
-        # Create a persistent client for ChromaDB
-        self.db_client = chromadb.PersistentClient(path=persist_directory)
-        
-        # Get or create our document collection
-        self.collection = self.db_client.get_or_create_collection(name=collection_name)
-        
-        current_document_count = self.collection.count()
-        print(f"Vector store ready. Existing documents in collection: {current_document_count}")
-
-    def add_documents(self, document_chunks_list, computed_embeddings):
-        """
-        Saves text chunks, their embeddings, and unique IDs into ChromaDB.
-        """
-        print("Preparing documents and IDs for database insertion...")
-        
-        # Extract plain text from document chunk objects
-        extracted_text_list = [chunk.page_content for chunk in document_chunks_list]
-        
-        # Generate a unique ID string for every single chunk
-        generated_ids = [f"chunk_id_{index}" for index in range(len(document_chunks_list))]
-        
-        print(f"Adding {len(extracted_text_list)} items into the ChromaDB collection...")
-        self.collection.add(
-            documents=extracted_text_list,
-            embeddings=computed_embeddings.tolist(),
-            ids=generated_ids
+        self.client = chromadb.PersistentClient(path=persist_directory)
+        # Use cosine distance: 0 = exact match, higher = less similar
+        self.collection = self.client.get_or_create_collection(
+            name=collection_name,
+            metadata={"hnsw:space": "cosine"},
         )
-        print("Documents successfully added to the vector store database.")
+
+        space = (self.collection.metadata or {}).get("hnsw:space", "l2")
+        print(f"ChromaDB ready (distance metric: {space}, chunks: {self.collection.count()})")
+        if space != "cosine":
+            print(f"Warning: Delete '{persist_directory}' once so it rebuilds with cosine distance.")
+
+    def add_documents(self, chunks, embeddings):
+        texts = [chunk.page_content for chunk in chunks]
+        emb_list = embeddings.tolist()
+        existing = self.collection.count()
+
+        # Add in small batches so large cookbooks don't hit ChromaDB's limit
+        batch_size = 500
+        for i in range(0, len(texts), batch_size):
+            batch_texts = texts[i : i + batch_size]
+            batch_embs = emb_list[i : i + batch_size]
+            batch_ids = [f"chunk_id_{existing + j}" for j in range(i, i + len(batch_texts))]
+
+            self.collection.add(
+                documents=batch_texts,
+                embeddings=batch_embs,
+                ids=batch_ids,
+            )
+
+        print(f"Added {len(texts)} chunks to ChromaDB.")
 
 
-# STEP 5: RAG RETRIEVER CLASS
 class RAGRetriever:
-    """
-    Searches the vector database using a user question 
-    to find the most relevant cookbook text chunks.
-    """
-    def __init__(self, vector_store_instance, embedding_manager_instance):
-        print("Initializing RAG Retriever...")
-        self.vector_store = vector_store_instance
-        self.embedding_manager = embedding_manager_instance
+    def __init__(self, vector_store, embedding_manager):
+        self.vector_store = vector_store
+        self.embedding_manager = embedding_manager
+        self.last_distances = []
 
-    def retreive(self, search_query, top_k=5):
-        print(f"Retriever received search query: '{search_query}'")
-        
-        # Convert the user's question into a vector embedding
-        query_vector_embedding = self.embedding_manager.generate_embeddings([search_query])[0]
-        
-        print(f"Querying ChromaDB for the top {top_k} most relevant matches...")
-        database_query_results = self.vector_store.collection.query(
-            query_embeddings=[query_vector_embedding.tolist()],
-            n_results=top_k
+    def retrieve(self, query, top_k=3, max_distance=0.65):
+        self.last_distances = []
+        total_chunks = self.vector_store.collection.count()
+        if total_chunks == 0:
+            print("Vector store is empty.")
+            return []
+
+        query_embedding = self.embedding_manager.generate_embeddings([query])[0]
+
+        results = self.vector_store.collection.query(
+            query_embeddings=[query_embedding.tolist()],
+            n_results=min(top_k, total_chunks),
+            include=["documents", "distances"],
         )
-        
-        # Format the retrieved results neatly into a list of dictionaries
-        formatted_retrieved_documents = []
-        
-        if database_query_results['documents'] and database_query_results['documents'][0]:
-            matching_texts = database_query_results['documents'][0]
-            print(f"Found {len(matching_texts)} matching text chunks from database.")
-            
-            for matching_text_item in matching_texts:
-                formatted_retrieved_documents.append({'content': matching_text_item})
-        else:
-            print("No matching documents found in the database for this query.")
-            
-        return formatted_retrieved_documents
+
+        good_chunks = []
+        if results["documents"] and results["documents"][0]:
+            docs = results["documents"][0]
+            distances = results["distances"][0]
+
+            for i in range(len(docs)):
+                dist = round(float(distances[i]), 4)
+                self.last_distances.append(dist)
+
+                if dist <= max_distance:
+                    good_chunks.append({"content": docs[i], "distance": dist})
+                else:
+                    print(f"Skipped chunk {i + 1} (distance {dist} > cutoff {max_distance})")
+
+        print(f"Distances: {self.last_distances} | Kept {len(good_chunks)} chunk(s)")
+        return good_chunks
 
 
-# STEP 6: SIMPLE RAG FUNCTION FOR LLM ANSWER GENERATION
-def rag_simple(user_query, retriever_instance, language_model, top_k=5):
-    """
-    Gathers relevant context chunks using the retriever, 
-    builds a prompt, and asks Groq LLM to generate an answer.
-    """
-    print(f"Running simple RAG pipeline for question: '{user_query}'")
-    
-    # Step A: Retrieve relevant context chunks
-    retrieved_chunks = retriever_instance.retreive(user_query, top_k=top_k)
-    
-    # Step B: Combine chunk contents into a single context string
-    combined_context_text = "\n\n".join([chunk['content'] for chunk in retrieved_chunks])
-    
-    if not combined_context_text:
-        print("Context is empty. Returning default message.")
-        return "No relevant information found."
+def initialize_vector_store_if_empty(vector_store, embedding_manager, pdf_directory="data/pdf_documents"):
+    if vector_store.collection.count() > 0:
+        print("Vector store already has data. Skipping PDF loading.")
+        return
 
-    # Step C: Construct the final prompt for the language model
-    constructed_prompt = f"""Use the context below to answer the question accurately. 
-Start your response exactly with "Here's how to cook {user_query}:" followed by the ingredients and step-by-step instructions.
+    print("Vector store is empty. Loading PDFs now...")
+    raw_docs = process_all_pdfs(pdf_directory)
+    if not raw_docs:
+        print(f"No PDFs found in '{pdf_directory}'.")
+        return
+
+    chunks = split_documents(raw_docs)
+    if not chunks:
+        print("No readable text found in the PDFs.")
+        return
+
+    texts = [chunk.page_content for chunk in chunks]
+    embeddings = embedding_manager.generate_embeddings(texts)
+    vector_store.add_documents(chunks, embeddings)
+
+
+def rag_simple(user_query, retriever, language_model, top_k=3, max_distance=0.65):
+    retrieved_chunks = retriever.retrieve(user_query, top_k=top_k, max_distance=max_distance)
+
+    # Stop before calling the LLM if no chunk is close enough
+    if not retrieved_chunks:
+        print("No chunk passed the similarity cutoff. Skipping LLM call.")
+        return "Sorry, I could not find this in the provided cooking PDFs."
+
+    context = "\n\n".join([chunk["content"] for chunk in retrieved_chunks])
+
+    prompt = f"""You are a cooking assistant. Answer the question using ONLY the context below.
+
+Rules:
+- Do not use outside knowledge or guess missing details like calories, cooking times, or recipes.
+- If the question asks about something unsafe or inedible (like motor oil or metal in a microwave), give a short safety warning and stop. Do not add a recipe.
+- If the context does not have the answer, reply: "Sorry, I could not find this in the provided cooking PDFs." and mention what is missing if helpful.
+- Only start with "Here's how to cook {user_query}:" if the user is asking for a recipe and that recipe is actually in the context.
+- For specific factual questions (like baking time, pan size, or herbs), give a direct answer without adding a full recipe.
 
 Context:
-{combined_context_text}
+{context}
 
 Question: {user_query}
 Answer:"""
 
-    print("Sending constructed prompt to Groq LLM...")
-    llm_response = language_model.invoke(constructed_prompt)
-    print("Received response from Groq LLM.")
-    
-    return llm_response.content
+    print("Sending prompt to Groq LLM...")
+    response = language_model.invoke(prompt)
+    return response.content
 
 
-# STEP 7: AUTO-INITIALIZATION HELPER FUNCTION
-def initialize_vector_store_if_empty(vectorstore_instance, embedding_manager_instance, pdf_directory="data/pdf_documents"):
-    """
-    Checks if the vector database is empty. If it is, 
-    it automatically processes, chunks, embeds, and stores the PDFs.
-    """
-    print("Checking if vector database needs initialization...")
-    existing_count = vectorstore_instance.collection.count()
-    
-    if existing_count == 0:
-        print("Vector store is completely empty! Starting automatic PDF processing...")
-        
-        raw_pdf_docs = process_all_pdfs(pdf_directory)
-        
-        if raw_pdf_docs:
-            split_text_chunks = split_documents(raw_pdf_docs)
-            
-            text_contents_only = [chunk.page_content for chunk in split_text_chunks]
-            computed_embeddings = embedding_manager_instance.generate_embeddings(text_contents_only)
-            
-            vectorstore_instance.add_documents(split_text_chunks, computed_embeddings)
-            print("Automatic PDF ingestion and embedding completed successfully!")
-        else:
-            print("Warning: No documents were found to process.")
-    else:
-        print(f"Vector store already contains {existing_count} chunks. Skipping ingestion.")
-
-
-# STEP 8: MAIN EXECUTION SCRIPT (CLI TEST MODE)
 if __name__ == "__main__":
-    print("STARTING RAG PROJECT IN TERMINAL TEST MODE")
-    
-    # 1. Initialize embedding manager and vector store
-    my_embedding_manager = EmbeddingManager(model_name="all-MiniLM-L6-v2")
-    my_vector_store = VectorStore(collection_name="pdf_documents", persist_directory="data/vector_store")
-    
-    # 2. Run initialization check
-    initialize_vector_store_if_empty(my_vector_store, my_embedding_manager, pdf_directory="data/pdf_documents")
-    
-    # 3. Setup retriever
-    my_rag_retriever = RAGRetriever(my_vector_store, my_embedding_manager)
-    
-    # 4. Setup Groq LLM client
-    groq_secret_api_key = os.getenv("GROQ_API_KEY")
-    if not groq_secret_api_key:
-        print("ERROR: GROQ_API_KEY is missing from environment variables!")
-    
-    my_chat_groq_llm = ChatGroq(
-        groq_api_key=groq_secret_api_key,
-        model_name="openai/gpt-oss-20b",
-        temperature=0.1
+    print("STARTING RAG PROJECT IN TERMINAL MODE")
+
+    embedding_manager = EmbeddingManager(model_name="all-MiniLM-L6-v2")
+    vector_store = VectorStore(
+        collection_name="pdf_documents",
+        persist_directory="data/vector_store",
     )
-    
-    # 5. Interactive terminal question test
-    user_test_question = input("Ask any question related to your cooking PDFs: ")
-    
-    final_answer_output = rag_simple(user_test_question, my_rag_retriever, my_chat_groq_llm)
-    
-    print("FINAL ANSWER:")
-    print(final_answer_output)
+    initialize_vector_store_if_empty(
+        vector_store,
+        embedding_manager,
+        pdf_directory="data/pdf_documents",
+    )
+    retriever = RAGRetriever(vector_store, embedding_manager)
+
+    groq_api_key = os.getenv("GROQ_API_KEY")
+    if not groq_api_key:
+        raise SystemExit("Error: GROQ_API_KEY is missing in your .env file.")
+
+    llm = ChatGroq(
+        groq_api_key=groq_api_key,
+        model_name="openai/gpt-oss-20b",
+        temperature=0.1,
+        max_tokens=4096,
+    )
+
+    question = input("Ask any question related to your cooking PDFs: ")
+    answer = rag_simple(question, retriever, llm, top_k=3, max_distance=0.65)
+    print("\nFINAL ANSWER:")
+    print(answer)
