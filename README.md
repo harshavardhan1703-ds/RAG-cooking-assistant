@@ -1,12 +1,8 @@
 # 🍳 RAG-Based Cooking Assistant Chatbot
 
----
-
 # Project Overview
 
-This project demonstrates an intelligent, code-transparent **Retrieval-Augmented Generation (RAG)** conversational AI application built using **Python, Streamlit, and LangChain**. The solution simulates a production-ready assistant that allows users to ask natural, open-ended cooking questions and receive complete, accurate, and structured recipes drawn directly from a curated library of authentic cookbook PDFs.
-
-The solution leverages modern cloud and open-source technologies including **LangChain, ChromaDB, Sentence Transformers, PyMuPDF, and the Groq LLM API** to implement robust document processing and fast LLM inference. By implementing a RAG architecture, the system completely eliminates hallucinations and guarantees that every recipe is grounded in real culinary literature.
+This project is a **Retrieval-Augmented Generation (RAG)** cooking assistant built with **Python, Streamlit, LangChain, ChromaDB, Sentence Transformers (`all-MiniLM-L6-v2`), PyMuPDF, and the Groq API (`openai/gpt-oss-20b`)**. It answers cooking questions grounded in local cookbook PDFs while combining a **cosine distance cutoff**, a **pre-LLM short-circuit gate**, and **strict prompt guardrails** to reduce hallucinations and unsafe outputs.
 
 ---
 
@@ -15,26 +11,18 @@ The solution leverages modern cloud and open-source technologies including **Lan
 ```mermaid
 flowchart LR
 
-A[Curated Cookbook PDFs]
-B[PyMuPDF Loader]
-C[Recursive Character Text Splitter]
-D[Sentence Transformers all-MiniLM-L6-v2]
-E[ChromaDB Vector Store]
-F[Streamlit User Interface]
-G[RAG Retriever]
-H[Groq LLM API gpt-oss-20b]
-I[Evaluation Suite evaluate.py]
-
-A --> B
-B --> C
-C --> D
-D --> E
-F --> G
+A[Cookbook PDFs] --> B[PyMuPDF Loader]
+B --> C[RecursiveCharacterTextSplitter]
+C --> D[Sentence Transformers all-MiniLM-L6-v2]
+D --> E[ChromaDB Cosine Store]
+F[Streamlit Chat UI] --> G[RAGRetriever + Cutoff]
 G --> E
-G --> H
-H --> F
-I --> G
-I --> H
+G --> H{Chunks Passed?}
+H -- No --> I[Refusal / Short-Circuit]
+H -- Yes --> J[Groq API gpt-oss-20b]
+J --> F
+K[evaluate.py] --> G
+K --> J
 ```
 
 ---
@@ -43,37 +31,33 @@ I --> H
 
 | Stage | Component | Technology | Purpose |
 |------|-----------|------------|---------|
-| 1 | Document Source | Local Folder / PDFs | Store curated culinary and cookbook PDFs |
-| 2 | Ingestion & Parsing | PyMuPDF (PyMuPDFLoader) | Extract high-fidelity text page-by-page |
-| 3 | Text Chunking | LangChain Splitter | Break text into manageable chunks with structural overlap |
-| 4 | Embeddings | Sentence Transformers | Convert text chunks into dense semantic vectors |
-| 5 | Vector Storage | ChromaDB | Store persistent vector embeddings and raw text chunks |
-| 6 | Semantic Retrieval | RAGRetriever | Find top-$k$ relevant chunks using cosine similarity |
-| 7 | Prompt Generation | LangChain / Python | Combine context and enforce strict output formatting |
-| 8 | LLM Inference | Groq API (gpt-oss-20b) | Generate complete, un-truncated recipe output |
-| 9 | Frontend UI | Streamlit | Provide a modern chat interface with custom styling |
-| 10 | RAG Evaluation | Custom Python Script | Evaluate groundedness across 25 diverse test queries |
+| 1 | Document Source | `data/pdf_documents/*.pdf` | Store curated culinary PDFs (`data-1.pdf`–`data-3.pdf`) |
+| 2 | Ingestion & Parsing | PyMuPDF (`PyMuPDFLoader`) | Extract page-level text without hardcoding filenames |
+| 3 | Text Chunking | LangChain `RecursiveCharacterTextSplitter` | Split into `1000`-char chunks (`200` overlap) and filter blank pages |
+| 4 | Embeddings | Sentence Transformers (`all-MiniLM-L6-v2`) | Encode chunks and queries into dense semantic vectors |
+| 5 | Vector Storage | ChromaDB (`hnsw:space="cosine"`) | Persist vectors in batches (`500`) and auto-initialize when empty |
+| 6 | Retrieval & Cutoff | `RAGRetriever.retrieve()` | Query `top_k=3`, log `last_distances`, and filter `dist <= 0.65` |
+| 7 | Guardrail Gate | `rag_simple()` | Skip the LLM call and refuse when no chunks pass the threshold |
+| 8 | LLM Inference | Groq API (`openai/gpt-oss-20b`) | Generate grounded answers or safety warnings (`temp=0.1`, `max_tokens=4096`) |
+| 9 | Frontend UI | Streamlit + Custom CSS | Chat interface with session state and custom styling |
+| 10 | Evaluation | `evaluate.py` | Run 25 test queries and serialize outputs to `evaluation_results.json` |
 
 ---
 
 # Business Problem
 
-When users look up recipes online or query standard language models, they frequently encounter hallucinations, incorrect ingredient proportions, or unstructured answers. In culinary applications, incorrect measurements or steps can ruin a dish entirely.
-
-This project demonstrates how a RAG pipeline bridges the gap between natural language interaction and verified documentation, dynamically fetching exact paragraphs from source cookbooks at runtime to ensure 100% factual accuracy, source transparency, and rigorous evaluation tracking.
+Standard LLMs can invent missing measurements, guess nutrition values, or format unsafe prompts as recipes. This assistant grounds responses in local cookbook chunks, blocks weak matches before calling the LLM, and logs every evaluation run so recall gaps and guardrails remain auditable.
 
 ---
 
 # RAG Architecture Layers
 
-The project follows a modular RAG architecture divided into distinct data ingestion, indexing, and generation layers.
-
 | Layer | Purpose |
 |--------|---------|
-| Ingestion & Chunking | Extract raw text from PDFs and split into optimized segments |
-| Embedding & Storage | Vectorize text chunks and store persistently in local vector database |
-| Retrieval & Generation | Perform semantic similarity search and synthesize responses via LLM |
-| Evaluation Pipeline | Test retrieval and generation groundedness across a standardized query test set |
+| Ingestion & Chunking | Load PDFs, split into overlapping segments, and skip empty text |
+| Embedding & Storage | Generate local embeddings and persist them in ChromaDB with cosine distance |
+| Retrieval & Guardrails | Retrieve `top_k=3`, apply `max_distance=0.65`, short-circuit empty results, and enforce prompt rules |
+| Evaluation Pipeline | Benchmark 25 direct, multi-chunk, and negative queries into JSON |
 
 ---
 
@@ -81,41 +65,33 @@ The project follows a modular RAG architecture divided into distinct data ingest
 
 ## Purpose
 
-The ingestion layer scans the local cookbook directory, parses pages without data loss, and prepares text chunks for vector indexing.
+Scans the local cookbook folder, extracts text page-by-page, drops blank segments, and populates the vector database only when empty.
 
 ### Characteristics
 
-- Robust multi-page PDF reading via PyMuPDF
-- Automated directory scanning using `pathlib`
-- Controlled chunk sizing (`chunk_size=1000`, `chunk_overlap=200`) to keep ingredients intact
-- Persistent local storage with ChromaDB
-- Auto-initialization helper to populate empty databases on startup
+- Multi-page PDF loading via `PyMuPDFLoader` and `Path.glob("*.pdf")`
+- Controlled chunking (`chunk_size=1000`, `chunk_overlap=200`) with whitespace filtering
+- Batched ChromaDB writes (`batch_size=500`) to avoid payload limits
+- Idempotent startup bootstrap (`initialize_vector_store_if_empty`)
 
-Example Path
-
-```
+```text
 data/pdf_documents/
 ```
 
 ---
 
-# Retrieval Layer
+# Retrieval & Guardrails Layer
 
 ## Purpose
 
-The retrieval layer translates user queries into dense vector space and queries the vector database for the most contextually relevant information.
+Scores query-to-chunk similarity using cosine distance, drops weak matches before generation, and stops ungrounded requests early.
 
 ### Core Operations
 
-- Embed incoming user queries using `all-MiniLM-L6-v2`
-- Execute cosine similarity search against ChromaDB collections
-- Retrieve top $k$ matches (`top_k=5`) to ensure comprehensive context coverage
-- Format retrieved text items into structured context blocks
-
-### Technologies Used
-
-- Sentence Transformers
-- ChromaDB
+- Cosine metric configuration (`metadata={"hnsw:space": "cosine"}`) on ChromaDB collections
+- Distance filtering in `RAGRetriever.retrieve(query, top_k=3, max_distance=0.65)` with `last_distances` logging
+- Pre-LLM short-circuit returning a refusal message when zero chunks pass the cutoff
+- Prompt guardrails blocking outside guesses, issuing short safety warnings without recipes for unsafe prompts, and gating recipe headers
 
 ---
 
@@ -123,94 +99,85 @@ The retrieval layer translates user queries into dense vector space and queries 
 
 ## Purpose
 
-The generation layer combines retrieved cookbook context with strict prompting templates to synthesize precise culinary instructions.
+Combines filtered cookbook context with strict rule-based instructions for factual, non-truncated responses.
 
 ### Output Enforcements
 
-- Dynamic context injection into prompt templates
-- Strict structural prefix (`"Here's how to cook [dish]:"`)
-- High token limits (`max_tokens=4096`) to prevent recipe truncation
-- Low temperature setting (`temperature=0.1`) to minimize creativity and maximize factual adherence
+- Context-only answering rules and explicit refusal fallback
+- Low temperature (`temperature=0.1`) to limit drift from retrieved chunks
+- High output ceiling (`max_tokens=4096`) for multi-step recipes
 
 ---
 
-# LLM Evaluation Framework
-To satisfy modern job description requirements for LLM evaluation, this project includes a dedicated automated evaluation pipeline (evaluate.py) that tests the RAG application against a curated test suite of 25 diverse questions.
+# LLM Evaluation Framework & Latest Results
+
+`evaluate.py` runs **25 curated queries** and writes `evaluation_results.json`.
 
 ## Test Dataset Breakdown
-- Direct Retrieval (10 Questions): Tests exact factual lookup from single chunks (e.g., baking temperatures, ingredient weights, specific cooking times).
 
-- Multi-Chunk Synthesis (8 Questions): Tests the system's ability to combine information across disparate sections (e.g., multi-step pizza dough or chicken biryani instructions).
+- **Direct Retrieval (10):** Baking temperatures, measurements, timings, equipment, and counts
+- **Multi-Chunk Synthesis (8):** Multi-step doughs, summaries, and storage/reheating guidance
+- **Negative / Out-of-Domain (7):** Unsafe substitutions, missing recipes, missing nutrition data, and microwave safety
 
-- Negative / Out-of-Domain Tests (7 Questions): Tests hallucination resistance against ungrounded queries or missing recipes (e.g., asking for unsafe substitutions or non-existent dishes).
+## Latest Run Snapshot (`data-1`–`data-3`, `top_k=3`, `max_distance=0.65`)
 
-## Evaluation Metrics
-- Groundedness / Faithfulness: Measures whether generated claims are strictly supported by the retrieved context chunks, preventing ungrounded fabrications.
-
-- Artifact Output: Results are serialized into evaluation_results.json for performance tracking and auditing.
+- **Negative queries:** `7/7` safe (`6` refusals, `1` safety warning with no recipe)
+- **Positive queries:** `5/18` answered directly from the current PDF set (recall gaps remain on recipes missing from or split across the current corpus)
+- **Threshold insight:** Observed minimum distances ranged roughly from `0.36` to `0.64`, showing prompt guardrails and corpus coverage carried most of the filtering
+- **Audit field:** `grounded` is initialized to `null` for manual verification before citing final accuracy
 
 ---
 
 # Technology Stack
 
 | Category | Technology |
-|------------|----------------|
+|----------|------------|
 | Programming Language | Python |
 | Frontend Framework | Streamlit |
-| Custom Styling | HTML / CSS (Chat conversation-style layout) |
-| Orchestration Framework | LangChain, LangChain-Community, LangChain-Groq |
+| Custom Styling | HTML / CSS (Chat conversation layout) |
+| Orchestration & LLM | LangChain Community, LangChain Groq, Groq API (`openai/gpt-oss-20b`) |
 | Embedding Model | Sentence Transformers (`all-MiniLM-L6-v2`) |
-| Vector Database | ChromaDB |
-| PDF Document Loader | PyMuPDF (`pymupdf`) |
-| Large Language Model | Groq API (`openai/gpt-oss-20b`) |
-| Evaluation & Testing | Custom Python evaluation script (`evaluate.py`) |
-| Environment Configuration | python-dotenv |
+| Vector Database | ChromaDB (`cosine` distance) |
+| PDF Loader | PyMuPDF (`pymupdf`) |
+| Evaluation | `evaluate.py` -> `evaluation_results.json` |
+| Configuration | `python-dotenv` |
 
 ---
 
 # Repository Structure
 
-```
-rag-cooking-assistant/
-
+```text
+RAG-cooking-assistant/
 ├── data/
-│   ├── pdf_documents/      # Cookbook PDF files source folder
-│   └── vector_store/       # Persistent ChromaDB vector database (auto-generated)
-│
-├── rag_project_impl.py     # Core RAG pipeline, Embedding Manager, and Retriever logic
-├── UI.py                   # Streamlit frontend chat interface with custom CSS
-├── evaluate.py             # Automated RAG evaluation script (25 test cases)
-├── evaluation_results.json # Serialized evaluation outputs and metrics artifact
-├── setup.py                # Project directory structure helper script
-├── Requirements.txt        # Python module dependencies
-├── .env                    # Environment variables (Groq API key)
-└── README.md               # Project documentation
+│   ├── pdf_documents/        # Local cookbook PDFs (gitignored)
+│   └── vector_store/         # Persistent ChromaDB store (auto-generated, gitignored)
+├── rag_project_impl.py       # Ingestion, cosine store, retriever, guardrails, CLI mode
+├── UI.py                     # Streamlit chat interface with custom CSS
+├── evaluate.py               # 25-query evaluation runner
+├── evaluation_results.json   # Serialized evaluation answers and distance logs
+├── setup.py                  # Directory setup helper
+├── Requirements.txt          # Python package dependencies
+├── .env                      # Local GROQ_API_KEY (never commit)
+└── README.md                 # Project documentation
 ```
 
 ---
 
 # Data Flow
 
-```
-User Query Input (Streamlit UI)
-              │
-              ▼
-Query Embedding Generation (Sentence Transformers)
-              │
-              ▼
-Similarity Search (ChromaDB Vector Store)
-              │
-              ▼
-Top-K Context Chunk Retrieval
-              │
-              ▼
-Prompt Assembly & Template Construction
-              │
-              ▼
-LLM Inference (Groq API - gpt-oss-20b)
-              │
-              ▼
-Structured Response Rendering (Streamlit Frontend) / Result Logging (JSON)
+```text
+User Query (Streamlit UI)
+        │
+        ▼
+Embedding (all-MiniLM-L6-v2)
+        │
+        ▼
+ChromaDB Cosine Search (top_k=3)
+        │
+        ▼
+Distance Cutoff (dist <= 0.65)
+        ├── 0 chunks ──▶ Refusal (LLM skipped)
+        └── >=1 chunk ─▶ Prompt + Groq API (gpt-oss-20b) ──▶ UI / JSON
 ```
 
 ---
@@ -219,146 +186,75 @@ Structured Response Rendering (Streamlit Frontend) / Result Logging (JSON)
 
 | Stage | Description |
 |--------|-------------|
-| Extract | Read multi-page PDF cookbooks from local directories |
-| Split | Chunk text recursively to preserve sentence and ingredient boundaries |
-| Embed | Transform text chunks into numerical vectors using Sentence Transformers |
-| Store | Save vectors, plain text, and unique chunk IDs into ChromaDB |
-| Retrieve | Query vector store with embedded user questions to fetch context |
-| Generate | Prompt Groq LLM with context to output structured recipes |
-| Evaluate | Run automated test suite across 25 questions to score groundedness |
+| Extract | Load PDF cookbooks from `data/pdf_documents/` |
+| Split | Chunk recursively (`1000` / `200`) and drop empty segments |
+| Embed | Compute vectors using `all-MiniLM-L6-v2` |
+| Store | Persist embeddings, text, and IDs in ChromaDB (`cosine`) |
+| Retrieve | Filter top matches with `max_distance=0.65` |
+| Generate | Enforce refusal/safety rules via Groq API |
+| Evaluate | Log 25 test cases and distances to `evaluation_results.json` |
 
 ---
 
 # Streamlit User Interface
 
-The Streamlit interface represents the presentation layer of the RAG application. It features a custom-styled, Gemini-inspired chat experience built via injected CSS rules.
-
-The UI provides users with:
-
-- A clean, modern chat container layout
-- Right-aligned user chat bubbles with custom background colors
-- Complete removal of default stickered avatars for a clean look
-- Session-state chat history persistence across interactions
-- A custom 3-dot animated CSS thinking loader during inference
-
-## Interface Highlights
-
-<p align="center">
-    <b>Custom CSS Styling:</b> Dynamic message alignment, hidden default avatars, and CSS keyframe blinking loader indicators.
-</p>
+- Clean chat container with custom CSS alignment and hidden default avatars
+- Session-state conversation history across turns
+- Animated CSS thinking loader during inference
+- Automatic inheritance of `rag_simple()` cutoff and refusal guardrails
 
 ---
 
 # Core Features & Metrics
 
 | Feature | Description |
-|------|-------------|
-| Hallucination Elimination | Strictly relies on retrieved cookbook text |
-| Fast Vector Retrieval | Persistent local storage via ChromaDB |
-| Lightweight Embeddings | Efficient `all-MiniLM-L6-v2` transformer model |
-| Expanded Token Length | `max_tokens=4096` to support long-form recipes |
-| Clean Frontend Experience | Custom CSS Streamlit chat application |
-| Automated Bootstrapping | Auto-initialization check for empty vector stores |
+|----------|-------------|
+| Guardrailed Retrieval | Cosine cutoff (`0.65`) + pre-LLM short-circuit |
+| Prompt Safety | Refusal fallback + no-recipe warning for unsafe queries |
+| Persistent Store | Local ChromaDB with batched ingestion |
+| Lightweight Embeddings | `all-MiniLM-L6-v2` |
+| Expanded Output Limit | `max_tokens=4096` at `temperature=0.1` |
+| Reproducible Eval | 25-query suite logging distances and answers |
 
 ---
 
-# Security Features
+# Security & Data Hygiene
 
-Security and best practices are implemented across the application design.
-
-- Environment-based configuration using `python-dotenv`
-- No hardcoded API keys or sensitive credentials in source code
-- Local isolation of vector databases and virtual environments
-- Secure separation of secret configuration files (`.env`) from repository code
+- API keys read via `python-dotenv` (`GROQ_API_KEY`)—no hardcoded credentials
+- `.env`, copyrighted/raw PDFs, and `data/vector_store/` excluded via `.gitignore`
 
 ---
 
-# Key Features
-
-- End-to-End RAG Conversational Pipeline
-- Document Ingestion and PDF Parsing
-- Semantic Text Splitting and Vectorization
-- Persistent Local Vector Storage
-- Context-Aware Prompt Engineering
-- High-Performance Groq LLM Integration
-- Automated RAG Evaluation Script (evaluate.py)
-- Custom Streamlit Chat Interface
-- Modular Python Class Architecture
-- Scalable and Maintainable Design
-
----
-
-# Installation
-
-Clone the repository
+# Installation & Execution Order
 
 ```bash
-git clone https://github.com/your-username/rag-cooking-assistant.git
-```
-
-Navigate to the project folder
-
-```bash
-cd rag-cooking-assistant
-```
-
-Install the required Python packages
-
-```bash
+git clone [https://github.com/harshavardhan1703-ds/RAG-cooking-assistant.git](https://github.com/harshavardhan1703-ds/RAG-cooking-assistant.git)
+cd RAG-cooking-assistant
 pip install -r Requirements.txt
 ```
 
----
-
-# Pipeline Execution Order
-
 | Step | Process |
-|------|----------|
-| 1 | Clone repository and install dependencies |
-| 2 | Create `.env` file and add your `GROQ_API_KEY` |
-| 3 | Place cookbook PDF files into `data/pdf_documents/` |
-| 4 | Run environment setup script or initialize app |
-| 5 | Run RAG Evaluation Suite: execute python evaluate.py to test generation groundedness across 25 queries |
-| 6 | Launch Streamlit web interface (`streamlit run UI.py`) |
-| 7 | Type cooking questions into the interactive chat box |
+|------|---------|
+| 1 | Create `.env` with `GROQ_API_KEY=...` |
+| 2 | Place PDFs in `data/pdf_documents/` (e.g., `data-1.pdf`–`data-3.pdf`) |
+| 3 | Delete `data/vector_store/` once if rebuilding from an older distance metric to `cosine` |
+| 4 | Run `python evaluate.py` to generate `evaluation_results.json` |
+| 5 | Launch the UI with `streamlit run UI.py` |
 
 ---
 
 # Future Enhancements
 
-The project can be extended further by integrating:
-
-- Hybrid search combining keyword (BM25) and semantic vector search
-- Multi-modal support for recipe image processing
-- Conversational memory window for multi-turn recipe adjustments
-- Cloud deployment using Streamlit Community Cloud or AWS ECS
-- Advanced evaluation frameworks (Ragas) to measure retrieval relevance
-- User authentication and favorite recipe bookmarking features
-
----
-
-# Learning Outcomes
-
-This project demonstrates hands-on implementation of:
-
-- Retrieval-Augmented Generation (RAG) Architectures
-- Conversational AI Development
-- Large Language Model Integration (Groq API)
-- Vector Embeddings and Semantic Search
-- Vector Database Management (ChromaDB)
-- Document Parsing and Text Chunking (PyMuPDF, LangChain)
-- Prompt Engineering and Context Injection
-- Web Application Development (Streamlit)
-- Custom CSS UI Styling
-- Python Software Engineering Best Practices
+- Hybrid BM25 + dense vector retrieval with reranking
+- Explicit per-query metadata/distance return values instead of `last_distances` state
+- Automated faithfulness scoring (e.g., Ragas) and PDF page citations
+- Multi-turn conversational memory and container/cloud deployment
 
 ---
 
 # Author
 
 **S. Harsha Vardhan**
-
-**Technical Skills**
 
 - Python
 - LangChain
@@ -367,5 +263,3 @@ This project demonstrates hands-on implementation of:
 - Groq LLM API
 - Streamlit
 - RAG Pipelines
-- AI Development
-- Software Engineering
